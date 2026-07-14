@@ -17,16 +17,24 @@
 #include "observatory_state.h"
 #include "sdkconfig.h"
 
-#define WIFI_SCANNER_QUEUE_LENGTH 4
+#define WIFI_SCANNER_QUEUE_LENGTH 1
 #define WIFI_SCANNER_TASK_STACK 8192
 #define WIFI_SCANNER_SCAN_TIMEOUT_MS 15000
 #define WIFI_SCANNER_FALLBACK_PASSWORD "observatory1234"
+#define WIFI_SCANNER_STOP_WAIT_MS 1000
 
 static const char *TAG = "wifi_scanner";
 
+typedef enum {
+    WIFI_SCANNER_COMMAND_SCAN = 1,
+    WIFI_SCANNER_COMMAND_CONFIG_CHANGED = 2,
+} wifi_scanner_command_t;
+
 static QueueHandle_t s_scan_queue;
 static TaskHandle_t s_scan_task;
+static portMUX_TYPE s_scan_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_scan_busy;
+static volatile bool s_scan_queued;
 static char s_device_name[OBSERVATORY_DEVICE_NAME_LEN];
 static wifi_scanner_update_callback_t s_update_callback;
 
@@ -71,6 +79,75 @@ static const char *configured_ap_password(void)
     return password;
 }
 
+static void drain_scan_notification(void)
+{
+    (void)xTaskNotifyStateClear(NULL);
+    while (ulTaskNotifyTake(pdTRUE, 0) > 0) {
+    }
+}
+
+static void set_scan_busy(bool busy)
+{
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    s_scan_busy = busy;
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+}
+
+static bool try_begin_scan(void)
+{
+    bool started = false;
+
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    if (!s_scan_busy) {
+        s_scan_busy = true;
+        started = true;
+    }
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+
+    return started;
+}
+
+static void begin_queued_scan(void)
+{
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    s_scan_queued = false;
+    s_scan_busy = true;
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+}
+
+static bool reserve_scan_command(void)
+{
+    bool reserved = false;
+
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    if (!s_scan_busy && !s_scan_queued) {
+        s_scan_queued = true;
+        reserved = true;
+    }
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+
+    return reserved;
+}
+
+static void release_scan_command(void)
+{
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    s_scan_queued = false;
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+}
+
+static void cleanup_timed_out_scan(void)
+{
+    esp_err_t stop_err = esp_wifi_scan_stop();
+    if (stop_err != ESP_OK && stop_err != ESP_ERR_WIFI_STATE) {
+        ESP_LOGW(TAG, "Failed to stop timed-out scan: %s", esp_err_to_name(stop_err));
+    }
+
+    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(WIFI_SCANNER_STOP_WAIT_MS));
+    drain_scan_notification();
+    (void)esp_wifi_clear_ap_list();
+}
+
 static esp_err_t configure_wifi_apsta(void)
 {
     build_device_name();
@@ -112,11 +189,11 @@ static esp_err_t configure_wifi_apsta(void)
 
 static esp_err_t run_scan_once(void)
 {
-    if (s_scan_busy) {
+    if (!wifi_scanner_is_busy() && !try_begin_scan()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    s_scan_busy = true;
+    drain_scan_notification();
 
     observatory_runtime_config_t config = observatory_state_get_config();
     uint32_t scan_started_ms = now_ms();
@@ -134,13 +211,14 @@ static esp_err_t run_scan_once(void)
     esp_err_t err = esp_wifi_scan_start(&scan_config, false);
     if (err != ESP_OK) {
         observatory_state_record_scan_error(now_ms(), err, "Failed to start Wi-Fi scan");
-        s_scan_busy = false;
+        set_scan_busy(false);
         return err;
     }
 
     if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(WIFI_SCANNER_SCAN_TIMEOUT_MS)) == 0) {
+        cleanup_timed_out_scan();
         observatory_state_record_scan_error(now_ms(), ESP_ERR_TIMEOUT, "Wi-Fi scan timed out");
-        s_scan_busy = false;
+        set_scan_busy(false);
         return ESP_ERR_TIMEOUT;
     }
 
@@ -148,7 +226,8 @@ static esp_err_t run_scan_once(void)
     err = esp_wifi_scan_get_ap_num(&total_found);
     if (err != ESP_OK) {
         observatory_state_record_scan_error(now_ms(), err, "Failed to read Wi-Fi scan count");
-        s_scan_busy = false;
+        (void)esp_wifi_clear_ap_list();
+        set_scan_busy(false);
         return err;
     }
 
@@ -168,9 +247,11 @@ static esp_err_t run_scan_once(void)
     err = esp_wifi_scan_get_ap_records(&records_to_read, records);
     if (err != ESP_OK) {
         observatory_state_record_scan_error(now_ms(), err, "Failed to read Wi-Fi scan records");
-        s_scan_busy = false;
+        (void)esp_wifi_clear_ap_list();
+        set_scan_busy(false);
         return err;
     }
+    (void)esp_wifi_clear_ap_list();
 
     uint32_t scan_finished_ms = now_ms();
     for (uint16_t i = 0; i < records_to_read; i++) {
@@ -193,11 +274,11 @@ static esp_err_t run_scan_once(void)
              records_to_read,
              truncated ? " truncated" : "");
 
+    set_scan_busy(false);
     if (s_update_callback != NULL) {
         s_update_callback(completed_scan_id);
     }
 
-    s_scan_busy = false;
     return ESP_OK;
 }
 
@@ -205,15 +286,26 @@ static void scanner_task(void *arg)
 {
     (void)arg;
 
-    uint8_t command = 0;
+    wifi_scanner_command_t command = WIFI_SCANNER_COMMAND_CONFIG_CHANGED;
     while (true) {
         observatory_runtime_config_t config = observatory_state_get_config();
         TickType_t wait_ticks = config.auto_scan_enabled ?
                                 pdMS_TO_TICKS(config.scan_interval_ms) :
                                 portMAX_DELAY;
 
-        bool manual_request = xQueueReceive(s_scan_queue, &command, wait_ticks) == pdTRUE;
-        if (!manual_request && !config.auto_scan_enabled) {
+        bool command_received = xQueueReceive(s_scan_queue, &command, wait_ticks) == pdTRUE;
+        if (command_received && command == WIFI_SCANNER_COMMAND_SCAN) {
+            begin_queued_scan();
+            (void)run_scan_once();
+            continue;
+        }
+
+        if (command_received && command == WIFI_SCANNER_COMMAND_CONFIG_CHANGED) {
+            config = observatory_state_get_config();
+            if (!config.auto_scan_enabled) {
+                continue;
+            }
+        } else if (!config.auto_scan_enabled) {
             continue;
         }
 
@@ -223,7 +315,7 @@ static void scanner_task(void *arg)
 
 esp_err_t wifi_scanner_init(void)
 {
-    s_scan_queue = xQueueCreate(WIFI_SCANNER_QUEUE_LENGTH, sizeof(uint8_t));
+    s_scan_queue = xQueueCreate(WIFI_SCANNER_QUEUE_LENGTH, sizeof(wifi_scanner_command_t));
     if (s_scan_queue == NULL) {
         return ESP_ERR_NO_MEM;
     }
@@ -255,12 +347,31 @@ esp_err_t wifi_scanner_request_scan(void)
     if (s_scan_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_scan_busy) {
+
+    if (!reserve_scan_command()) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    uint8_t command = 1;
-    if (xQueueSend(s_scan_queue, &command, 0) != pdTRUE) {
+    wifi_scanner_command_t command = WIFI_SCANNER_COMMAND_SCAN;
+    if (xQueueOverwrite(s_scan_queue, &command) != pdPASS) {
+        release_scan_command();
+        return ESP_ERR_TIMEOUT;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t wifi_scanner_notify_config_changed(void)
+{
+    if (s_scan_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (wifi_scanner_is_scan_queued()) {
+        return ESP_OK;
+    }
+
+    wifi_scanner_command_t command = WIFI_SCANNER_COMMAND_CONFIG_CHANGED;
+    if (xQueueOverwrite(s_scan_queue, &command) != pdPASS) {
         return ESP_ERR_TIMEOUT;
     }
 
@@ -269,7 +380,30 @@ esp_err_t wifi_scanner_request_scan(void)
 
 bool wifi_scanner_is_busy(void)
 {
-    return s_scan_busy;
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    bool busy = s_scan_busy;
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+
+    return busy;
+}
+
+bool wifi_scanner_is_scan_queued(void)
+{
+    taskENTER_CRITICAL(&s_scan_state_lock);
+    bool queued = s_scan_queued;
+    taskEXIT_CRITICAL(&s_scan_state_lock);
+
+    return queued;
+}
+
+bool wifi_scanner_uses_default_password(void)
+{
+    return strcmp(CONFIG_OBSERVATORY_AP_PASSWORD, WIFI_SCANNER_FALLBACK_PASSWORD) == 0;
+}
+
+bool wifi_scanner_admin_token_matches(const char *token)
+{
+    return token != NULL && strcmp(token, configured_ap_password()) == 0;
 }
 
 const char *wifi_scanner_device_name(void)

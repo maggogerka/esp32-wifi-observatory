@@ -11,9 +11,13 @@
 #define OBSERVATORY_MAX_APS 64
 #define OBSERVATORY_RSSI_HISTORY_SIZE 60
 #define OBSERVATORY_MAX_2G_CHANNEL 13
+#define OBSERVATORY_RECOMMENDATION_MAX_CHANNEL 11
 #define OBSERVATORY_CHANNEL_COUNT OBSERVATORY_MAX_2G_CHANNEL
 #define OBSERVATORY_MAX_EVENTS 40
 #define OBSERVATORY_RSSI_CHANGE_DB 12
+#define OBSERVATORY_DISAPPEARED_AFTER_MISSED 3
+#define OBSERVATORY_DISAPPEARED_AFTER_MS 90000U
+#define OBSERVATORY_EVICT_AFTER_MS 900000U
 #define OBSERVATORY_DEVICE_NAME_LEN 32
 #define OBSERVATORY_EVENT_MESSAGE_LEN 128
 #define OBSERVATORY_EVENT_SEVERITY_LEN 12
@@ -56,7 +60,10 @@ typedef struct {
     rssi_history_t rssi_history;
     bool seen_in_previous_scan;
     bool seen_in_current_scan;
+    bool disappearance_reported;
+    bool pinned;
     uint32_t missed_count;
+    uint16_t ssid_peer_count;
 } tracked_ap_t;
 
 typedef struct {

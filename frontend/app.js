@@ -9,7 +9,12 @@
     history: null,
     sortKey: 'rssi',
     sortDir: -1,
-    lastRefreshMs: 0
+    lastRefreshMs: 0,
+    lastSystemFetchMs: 0,
+    refreshInProgress: false,
+    refreshPending: false,
+    wsConnected: false,
+    fallbackPollTimer: null
   };
 
   const $ = (selector) => document.querySelector(selector);
@@ -22,9 +27,7 @@
 
   window.addEventListener('error', (event) => {
     const target = $('#last-update');
-    if (target) {
-      target.textContent = `UI error: ${event.message}`;
-    }
+    if (target) target.textContent = `UI error: ${event.message}`;
   });
 
   function formatBytes(value) {
@@ -48,6 +51,11 @@
     return 'signal-weak';
   }
 
+  function scannerBusy() {
+    const scanner = state.system && state.system.scanner;
+    return !!(scanner && (scanner.state === 'scanning' || scanner.state === 'queued' || scanner.queued));
+  }
+
   async function api(path, options) {
     const response = await fetch(path, Object.assign({ cache: 'no-store' }, options || {}));
     const json = await response.json();
@@ -58,44 +66,81 @@
     return json;
   }
 
-  async function refreshData() {
+  function setBadge(element, tone, text) {
+    if (!element) return;
+    element.className = `badge ${tone}`;
+    element.textContent = text;
+  }
+
+  function setBanner(text, show, warning) {
+    const banner = $('#connection-banner');
+    banner.textContent = text;
+    banner.classList.toggle('hidden', !show);
+    banner.classList.toggle('warning', !!warning);
+  }
+
+  function setSettingsStatus(text, tone) {
+    const status = $('#settings-status');
+    status.textContent = text || '';
+    status.className = `form-status ${tone || ''}`;
+  }
+
+  async function refreshData(options) {
+    const opts = Object.assign({ core: true, includeSystem: false, includeConfig: false }, options || {});
+    if (state.refreshInProgress) {
+      state.refreshPending = true;
+      return;
+    }
+
+    state.refreshInProgress = true;
+    const now = Date.now();
+    const includeSystem = opts.includeSystem || !state.system || now - state.lastSystemFetchMs > 20000;
+    const includeConfig = opts.includeConfig || !state.config;
+    const tasks = [];
+
+    if (includeSystem) {
+      tasks.push(api('/api/v1/system').then((system) => {
+        state.system = system;
+        state.lastSystemFetchMs = Date.now();
+      }));
+    }
+    if (opts.core) {
+      tasks.push(api('/api/v1/scan/latest').then((scan) => { state.scan = scan; }));
+      tasks.push(api('/api/v1/channels').then((channels) => { state.channels = channels; }));
+      tasks.push(api('/api/v1/events').then((events) => { state.events = events; }));
+    }
+    if (includeConfig) {
+      tasks.push(api('/api/v1/config').then((config) => { state.config = config; }));
+    }
+
     try {
-      const [system, scan, channels, events, config] = await Promise.all([
-        api('/api/v1/system'),
-        api('/api/v1/scan/latest'),
-        api('/api/v1/channels'),
-        api('/api/v1/events'),
-        api('/api/v1/config')
-      ]);
-      state.system = system;
-      state.scan = scan;
-      state.channels = channels;
-      state.events = events;
-      state.config = config;
+      await Promise.all(tasks);
       state.lastRefreshMs = Date.now();
+      setBanner('', false);
       renderAll();
-      if (state.selectedBssid) {
+      if (opts.core && state.selectedBssid) {
         loadHistory(state.selectedBssid);
       }
     } catch (error) {
       setBadge($('#scanner-state'), 'error', 'API error');
+      setBanner(error.message, true, false);
       $('#last-update').textContent = error.message;
+    } finally {
+      state.refreshInProgress = false;
+      if (state.refreshPending) {
+        state.refreshPending = false;
+        setTimeout(() => refreshData({ includeSystem: true }), 100);
+      }
     }
   }
 
   async function loadHistory(bssid) {
     try {
       state.history = await api(`/api/v1/history?bssid=${encodeURIComponent(bssid)}&limit=60`);
-      renderDetail();
-    } catch (error) {
+    } catch (_) {
       state.history = null;
-      renderDetail();
     }
-  }
-
-  function setBadge(element, tone, text) {
-    element.className = `badge ${tone}`;
-    element.textContent = text;
+    renderDetail();
   }
 
   function renderCards() {
@@ -112,10 +157,20 @@
 
     if (state.system) {
       $('#device-name').textContent = state.system.device.name;
-      const scannerState = state.system.scanner.state === 'scanning' ? 'Scanning' : 'Idle';
-      setBadge($('#scanner-state'), scannerState === 'Scanning' ? 'warn' : 'good', scannerState);
+      const scannerState = state.system.scanner.state;
+      const label = scannerState === 'scanning' ? 'Scanning' : scannerState === 'queued' ? 'Queued' : 'Idle';
+      setBadge($('#scanner-state'), label === 'Idle' ? 'good' : 'warn', label);
+      $('#security-warning').classList.toggle('hidden', !(state.system.security && state.system.security.default_ap_password));
     }
-    $('#last-update').textContent = state.lastRefreshMs ? `Updated ${new Date(state.lastRefreshMs).toLocaleTimeString()}` : 'Waiting for data';
+
+    const scanButton = $('#scan-now');
+    const busy = scannerBusy();
+    scanButton.disabled = busy;
+    scanButton.textContent = busy ? 'Scanning' : 'Scan now';
+
+    $('#last-update').textContent = state.lastRefreshMs ?
+      `Updated ${new Date(state.lastRefreshMs).toLocaleTimeString()}` :
+      'Waiting for data';
   }
 
   function fillChannelFilter() {
@@ -154,6 +209,10 @@
     });
   }
 
+  function cell(label, html, className) {
+    return `<td data-label="${label}"${className ? ` class="${className}"` : ''}>${html}</td>`;
+  }
+
   function renderTable() {
     const tbody = $('#ap-table');
     tbody.textContent = '';
@@ -168,21 +227,22 @@
     aps.forEach((ap) => {
       const row = document.createElement('tr');
       if (ap.bssid === state.selectedBssid) row.classList.add('selected');
-      row.innerHTML = `
-        <td>${escapeHtml(ap.ssid)}</td>
-        <td class="mono">${ap.bssid}</td>
-        <td class="mono ${signalClass(ap.rssi)}">${ap.rssi}</td>
-        <td class="mono">${ap.channel}</td>
-        <td>${ap.width}</td>
-        <td>${ap.auth}</td>
-        <td>${(ap.phy || []).join('/') || 'unknown'}</td>
-        <td>${ap.wps ? 'yes' : 'no'}</td>
-        <td class="mono">${ap.seen_count}</td>
-      `;
+      row.innerHTML = [
+        cell('SSID', escapeHtml(ap.ssid)),
+        cell('BSSID', ap.bssid, 'mono'),
+        cell('RSSI', ap.rssi, `mono ${signalClass(ap.rssi)}`),
+        cell('CH', ap.channel, 'mono'),
+        cell('Width', ap.width),
+        cell('Security', ap.auth),
+        cell('PHY', escapeHtml((ap.phy || []).join('/') || 'unknown')),
+        cell('WPS', ap.wps ? 'yes' : 'no'),
+        cell('Seen', ap.seen_count, 'mono')
+      ].join('');
       row.addEventListener('click', () => {
         state.selectedBssid = ap.bssid;
         loadHistory(ap.bssid);
         renderTable();
+        renderChannels();
       });
       tbody.appendChild(row);
     });
@@ -193,20 +253,22 @@
     tbody.textContent = '';
     (state.channels.channels || []).forEach((ch) => {
       const row = document.createElement('tr');
-      row.innerHTML = `
-        <td class="mono">${ch.channel}</td>
-        <td class="mono">${ch.ap_count}</td>
-        <td class="mono">${ch.strongest_rssi == null ? '-' : `${ch.strongest_rssi} dBm`}</td>
-        <td class="mono">${ch.wide_channel_count}</td>
-        <td class="mono">${ch.observed_interference}%</td>
-        <td class="mono">${ch.stability}%</td>
-        <td>${ch.rating}</td>
-      `;
+      row.innerHTML = [
+        cell('CH', ch.channel, 'mono'),
+        cell('APs', ch.ap_count, 'mono'),
+        cell('Strongest', ch.strongest_rssi == null ? '-' : `${ch.strongest_rssi} dBm`, 'mono'),
+        cell('Wide', ch.wide_channel_count, 'mono'),
+        cell('Score', `${ch.observed_interference}%`, 'mono'),
+        cell('Stability', `${ch.stability}%`, 'mono'),
+        cell('Rating', ch.rating)
+      ].join('');
       tbody.appendChild(row);
     });
 
+    $('#channel-note').textContent = state.channels.note ||
+      'Experimental recommendation based on observed access points. Validate against router region and real throughput measurements.';
     charts.drawChannels($('#channel-chart'), state.channels.channels || [], state.channels.recommended_channel);
-    charts.drawSpectrum($('#spectrum-chart'), state.scan.access_points || []);
+    charts.drawSpectrum($('#spectrum-chart'), state.scan.access_points || [], state.selectedBssid);
   }
 
   function renderEvents() {
@@ -256,6 +318,8 @@
       ['Last scan', state.system.scanner.last_scan_id],
       ['Scan duration', `${state.system.scanner.last_scan_duration_ms} ms`],
       ['Scanner', state.system.scanner.state],
+      ['Queued', state.system.scanner.queued ? 'yes' : 'no'],
+      ['Default AP password', state.system.security && state.system.security.default_ap_password ? 'yes' : 'no'],
       ['Last error', state.system.scanner.last_error]
     ];
 
@@ -316,11 +380,30 @@
       .replace(/'/g, '&#39;');
   }
 
+  function startFallbackPolling() {
+    if (state.fallbackPollTimer) return;
+    state.fallbackPollTimer = setInterval(() => {
+      if (!state.wsConnected) refreshData({ includeSystem: true });
+    }, 10000);
+  }
+
+  function stopFallbackPolling() {
+    if (!state.fallbackPollTimer) return;
+    clearInterval(state.fallbackPollTimer);
+    state.fallbackPollTimer = null;
+  }
+
   function connectWebSocket() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(`${protocol}//${location.host}/ws`);
 
-    socket.addEventListener('open', () => setBadge($('#ws-state'), 'good', 'WS connected'));
+    socket.addEventListener('open', () => {
+      state.wsConnected = true;
+      setBadge($('#ws-state'), 'good', 'WS connected');
+      setBanner('', false);
+      stopFallbackPolling();
+      refreshData({ includeSystem: true, includeConfig: !state.config });
+    });
     socket.addEventListener('message', (event) => {
       try {
         const message = JSON.parse(event.data);
@@ -329,10 +412,48 @@
       }
     });
     socket.addEventListener('close', () => {
+      state.wsConnected = false;
       setBadge($('#ws-state'), 'warn', 'WS disconnected');
+      setBanner('Connection lost. Fallback polling is active.', true, false);
+      startFallbackPolling();
       setTimeout(connectWebSocket, 3000);
     });
     socket.addEventListener('error', () => setBadge($('#ws-state'), 'error', 'WS error'));
+  }
+
+  function installSpectrumTooltip() {
+    const canvas = $('#spectrum-chart');
+    const tooltip = $('#spectrum-tooltip');
+    canvas.addEventListener('mousemove', (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const hits = canvas.__observatorySpectrumHits || [];
+      let best = null;
+      let bestScore = Infinity;
+      hits.forEach((hit) => {
+        const dx = Math.abs(x - hit.x);
+        const dy = Math.abs(y - hit.y);
+        if (dx <= hit.radius && dy < 52) {
+          const score = dx + dy * 2;
+          if (score < bestScore) {
+            bestScore = score;
+            best = hit.ap;
+          }
+        }
+      });
+
+      if (!best) {
+        tooltip.classList.add('hidden');
+        return;
+      }
+
+      tooltip.innerHTML = `${escapeHtml(best.ssid)}<br>${best.bssid}<br>CH ${best.channel} ${best.width} | ${best.rssi} dBm`;
+      tooltip.style.left = `${event.clientX + 12}px`;
+      tooltip.style.top = `${event.clientY + 12}px`;
+      tooltip.classList.remove('hidden');
+    });
+    canvas.addEventListener('mouseleave', () => tooltip.classList.add('hidden'));
   }
 
   function wireUi() {
@@ -365,17 +486,23 @@
     });
 
     $('#scan-now').addEventListener('click', async () => {
+      const button = $('#scan-now');
+      button.disabled = true;
+      button.textContent = 'Queued';
       try {
         await api('/api/v1/scan', { method: 'POST' });
-        setBadge($('#scanner-state'), 'warn', 'Scanning');
-        setTimeout(refreshData, 800);
+        setBadge($('#scanner-state'), 'warn', 'Queued');
+        if (!state.wsConnected) setTimeout(() => refreshData({ includeSystem: true }), 1500);
       } catch (error) {
         setBadge($('#scanner-state'), 'warn', 'Busy');
+        $('#last-update').textContent = error.message;
+        button.disabled = scannerBusy();
       }
     });
 
     $('#settings-form').addEventListener('submit', async (event) => {
       event.preventDefault();
+      setSettingsStatus('Saving...', 'warn');
       const payload = {
         scan_interval_ms: Number($('#setting-interval').value),
         max_records: Number($('#setting-max-records').value),
@@ -386,18 +513,30 @@
       try {
         state.config = await api('/api/v1/config', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Observatory-Admin': $('#setting-admin-token').value
+          },
           body: JSON.stringify(payload)
         });
+        setSettingsStatus('Settings saved', 'good');
         renderSettings();
+        refreshData({ core: false, includeSystem: true });
       } catch (error) {
-        alert(error.message);
+        setSettingsStatus(error.message, 'error');
       }
     });
+
+    installSpectrumTooltip();
   }
 
   wireUi();
   connectWebSocket();
-  refreshData();
-  setInterval(refreshData, 5000);
+  refreshData({ includeSystem: true, includeConfig: true });
+  setInterval(() => {
+    if (state.wsConnected) refreshData({ core: false, includeSystem: true });
+    if (state.lastRefreshMs && Date.now() - state.lastRefreshMs > 30000) {
+      setBanner('Data is stale. Waiting for the next device update.', true, true);
+    }
+  }, 20000);
 })();

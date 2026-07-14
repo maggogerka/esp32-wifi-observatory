@@ -2,8 +2,10 @@
 
 #include <ctype.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,7 @@
 
 #define API_BODY_LIMIT 512
 #define API_QUERY_LIMIT 160
+#define API_ADMIN_TOKEN_LIMIT 65
 
 static observatory_snapshot_t s_snapshot_copy;
 
@@ -110,6 +113,16 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *co
     return end_json(req);
 }
 
+static bool request_has_admin_auth(httpd_req_t *req)
+{
+    char token[API_ADMIN_TOKEN_LIMIT];
+    if (httpd_req_get_hdr_value_str(req, "X-Observatory-Admin", token, sizeof(token)) != ESP_OK) {
+        return false;
+    }
+
+    return wifi_scanner_admin_token_matches(token);
+}
+
 static bool copy_snapshot(void)
 {
     return observatory_state_copy_snapshot(&s_snapshot_copy);
@@ -134,76 +147,195 @@ static esp_err_t read_request_body(httpd_req_t *req, char *body, size_t body_siz
     return ESP_OK;
 }
 
-static const char *find_json_value(const char *body, const char *key)
+static const char *skip_ws(const char *cursor)
 {
-    char pattern[48];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(body, pattern);
-    if (pos == NULL) {
-        return NULL;
+    while (*cursor != '\0' && isspace((unsigned char)*cursor)) {
+        cursor++;
     }
 
-    pos = strchr(pos + strlen(pattern), ':');
-    if (pos == NULL) {
-        return NULL;
-    }
-    pos++;
-
-    while (*pos != '\0' && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-
-    return pos;
+    return cursor;
 }
 
-static bool json_get_uint32(const char *body, const char *key, uint32_t *out)
+static bool consume_char(const char **cursor, char expected)
 {
-    const char *pos = find_json_value(body, key);
-    if (pos == NULL || !isdigit((unsigned char)*pos)) {
+    const char *pos = skip_ws(*cursor);
+    if (*pos != expected) {
         return false;
     }
 
-    *out = (uint32_t)strtoul(pos, NULL, 10);
+    *cursor = pos + 1;
     return true;
 }
 
-static bool json_get_bool(const char *body, const char *key, bool *out)
+static bool parse_json_string_token(const char **cursor, char *out, size_t out_size)
 {
-    const char *pos = find_json_value(body, key);
-    if (pos == NULL) {
+    const char *pos = skip_ws(*cursor);
+    if (*pos != '"' || out_size == 0) {
         return false;
     }
+    pos++;
+
+    size_t written = 0;
+    while (*pos != '\0' && *pos != '"') {
+        unsigned char c = (unsigned char)*pos++;
+        if (c < 0x20) {
+            return false;
+        }
+        if (c == '\\') {
+            char escaped = *pos++;
+            switch (escaped) {
+            case '"':
+            case '\\':
+            case '/':
+                c = (unsigned char)escaped;
+                break;
+            case 'b':
+                c = '\b';
+                break;
+            case 'f':
+                c = '\f';
+                break;
+            case 'n':
+                c = '\n';
+                break;
+            case 'r':
+                c = '\r';
+                break;
+            case 't':
+                c = '\t';
+                break;
+            default:
+                return false;
+            }
+        }
+        if (written + 1 >= out_size) {
+            return false;
+        }
+        out[written++] = (char)c;
+    }
+
+    if (*pos != '"') {
+        return false;
+    }
+
+    out[written] = '\0';
+    *cursor = pos + 1;
+    return true;
+}
+
+static bool parse_json_uint32_token(const char **cursor, uint32_t *out)
+{
+    const char *pos = skip_ws(*cursor);
+    if (!isdigit((unsigned char)*pos)) {
+        return false;
+    }
+    if (*pos == '0' && isdigit((unsigned char)pos[1])) {
+        return false;
+    }
+
+    uint32_t value = 0;
+    while (isdigit((unsigned char)*pos)) {
+        uint32_t digit = (uint32_t)(*pos - '0');
+        if (value > (UINT32_MAX - digit) / 10U) {
+            return false;
+        }
+        value = (value * 10U) + digit;
+        pos++;
+    }
+
+    *out = value;
+    *cursor = pos;
+    return true;
+}
+
+static bool parse_json_bool_token(const char **cursor, bool *out)
+{
+    const char *pos = skip_ws(*cursor);
     if (strncmp(pos, "true", 4) == 0) {
         *out = true;
+        *cursor = pos + 4;
         return true;
     }
     if (strncmp(pos, "false", 5) == 0) {
         *out = false;
+        *cursor = pos + 5;
         return true;
     }
 
     return false;
 }
 
-static bool json_get_string(const char *body, const char *key, char *out, size_t out_size)
+static bool parse_config_json(const char *body, observatory_runtime_config_t *config)
 {
-    const char *pos = find_json_value(body, key);
-    if (pos == NULL || *pos != '"') {
+    const char *cursor = body;
+    bool saw_field = false;
+
+    if (!consume_char(&cursor, '{')) {
         return false;
     }
-    pos++;
 
-    size_t written = 0;
-    while (*pos != '\0' && *pos != '"' && written + 1 < out_size) {
-        if (*pos == '\\' && pos[1] != '\0') {
-            pos++;
-        }
-        out[written++] = *pos++;
+    cursor = skip_ws(cursor);
+    if (*cursor == '}') {
+        cursor++;
+        return *skip_ws(cursor) == '\0';
     }
-    out[written] = '\0';
 
-    return *pos == '"';
+    while (true) {
+        char key[32];
+        if (!parse_json_string_token(&cursor, key, sizeof(key)) ||
+            !consume_char(&cursor, ':')) {
+            return false;
+        }
+
+        if (strcmp(key, "scan_interval_ms") == 0) {
+            uint32_t value = 0;
+            if (!parse_json_uint32_token(&cursor, &value)) {
+                return false;
+            }
+            config->scan_interval_ms = value;
+        } else if (strcmp(key, "max_records") == 0) {
+            uint32_t value = 0;
+            if (!parse_json_uint32_token(&cursor, &value) || value > UINT16_MAX) {
+                return false;
+            }
+            config->max_records = (uint16_t)value;
+        } else if (strcmp(key, "auto_scan_enabled") == 0) {
+            if (!parse_json_bool_token(&cursor, &config->auto_scan_enabled)) {
+                return false;
+            }
+        } else if (strcmp(key, "show_hidden") == 0) {
+            if (!parse_json_bool_token(&cursor, &config->show_hidden)) {
+                return false;
+            }
+        } else if (strcmp(key, "scan_mode") == 0) {
+            char scan_mode[12];
+            if (!parse_json_string_token(&cursor, scan_mode, sizeof(scan_mode))) {
+                return false;
+            }
+            if (strcmp(scan_mode, "active") == 0) {
+                config->active_scan = true;
+            } else if (strcmp(scan_mode, "passive") == 0) {
+                config->active_scan = false;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        saw_field = true;
+        cursor = skip_ws(cursor);
+        if (*cursor == ',') {
+            cursor++;
+            continue;
+        }
+        if (*cursor == '}') {
+            cursor++;
+            return saw_field && *skip_ws(cursor) == '\0';
+        }
+
+        return false;
+    }
 }
 
 static void url_decode(char *text)
@@ -283,7 +415,12 @@ static esp_err_t system_handler(httpd_req_t *req)
 
     char device_name[OBSERVATORY_DEVICE_NAME_LEN * 2];
     json_escape(s_snapshot_copy.device_name, device_name, sizeof(device_name));
-    const char *scanner_state = (s_snapshot_copy.scan_in_progress || wifi_scanner_is_busy()) ? "scanning" : "idle";
+    const char *scanner_state = "idle";
+    if (s_snapshot_copy.scan_in_progress || wifi_scanner_is_busy()) {
+        scanner_state = "scanning";
+    } else if (wifi_scanner_is_scan_queued()) {
+        scanner_state = "queued";
+    }
 
     begin_json(req, NULL);
     send_chunkf(req,
@@ -299,15 +436,18 @@ static esp_err_t system_handler(httpd_req_t *req)
                 esp_get_minimum_free_heap_size(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     send_chunkf(req,
-                "\"scanner\":{\"state\":\"%s\",\"interval_ms\":%" PRIu32
+                "\"scanner\":{\"state\":\"%s\",\"queued\":%s,\"interval_ms\":%" PRIu32
                 ",\"auto_scan_enabled\":%s,\"last_scan_id\":%" PRIu32
-                ",\"last_scan_duration_ms\":%" PRIu32 ",\"last_error\":%d}}",
+                ",\"last_scan_duration_ms\":%" PRIu32 ",\"last_error\":%d},"
+                "\"security\":{\"default_ap_password\":%s}}",
                 scanner_state,
+                wifi_scanner_is_scan_queued() ? "true" : "false",
                 s_snapshot_copy.config.scan_interval_ms,
                 s_snapshot_copy.config.auto_scan_enabled ? "true" : "false",
                 s_snapshot_copy.scan_id,
                 s_snapshot_copy.scan_duration_ms,
-                s_snapshot_copy.last_error);
+                s_snapshot_copy.last_error,
+                wifi_scanner_uses_default_password() ? "true" : "false");
     return end_json(req);
 }
 
@@ -352,7 +492,9 @@ static esp_err_t channels_handler(httpd_req_t *req)
     begin_json(req, NULL);
     send_chunkf(req,
                 "{\"recommended_channel\":%u,\"method\":\"observed_ap_interference_score\","
-                "\"note\":\"Observed interference score is inferred from scan results, not measured channel utilization.\","
+                "\"note\":\"Experimental recommendation based on observed access points. "
+                "Validate against router region and real throughput measurements. "
+                "Observed interference score is inferred from scan results, not measured channel utilization.\","
                 "\"channels\":[",
                 (unsigned)s_snapshot_copy.recommended_channel);
 
@@ -506,14 +648,13 @@ static esp_err_t events_handler(httpd_req_t *req)
 
 static esp_err_t post_scan_handler(httpd_req_t *req)
 {
-    if (wifi_scanner_is_busy() || observatory_state_is_scan_in_progress()) {
+    if (wifi_scanner_is_busy() || wifi_scanner_is_scan_queued() || observatory_state_is_scan_in_progress()) {
         return send_error(req,
                           "409 Conflict",
                           "scan_busy",
                           "A Wi-Fi scan is already running");
     }
 
-    uint32_t scan_id = observatory_state_next_scan_id_hint();
     esp_err_t err = wifi_scanner_request_scan();
     if (err != ESP_OK) {
         return send_error(req,
@@ -523,7 +664,7 @@ static esp_err_t post_scan_handler(httpd_req_t *req)
     }
 
     begin_json(req, NULL);
-    send_chunkf(req, "{\"requested\":true,\"scan_id\":%" PRIu32 "}", scan_id);
+    send_chunkf(req, "{\"requested\":true,\"state\":\"queued\"}");
     return end_json(req);
 }
 
@@ -544,6 +685,13 @@ static esp_err_t get_config_handler(httpd_req_t *req)
 
 static esp_err_t put_config_handler(httpd_req_t *req)
 {
+    if (!request_has_admin_auth(req)) {
+        return send_error(req,
+                          "401 Unauthorized",
+                          "admin_auth_required",
+                          "Settings changes require the AP password");
+    }
+
     char body[API_BODY_LIMIT + 1];
     esp_err_t err = read_request_body(req, body, sizeof(body));
     if (err != ESP_OK) {
@@ -552,31 +700,11 @@ static esp_err_t put_config_handler(httpd_req_t *req)
 
     observatory_runtime_config_t config = observatory_state_get_config();
 
-    uint32_t number = 0;
-    if (json_get_uint32(body, "scan_interval_ms", &number)) {
-        config.scan_interval_ms = number;
-    }
-    if (json_get_uint32(body, "max_records", &number)) {
-        config.max_records = (uint16_t)number;
-    }
-
-    bool flag = false;
-    if (json_get_bool(body, "auto_scan_enabled", &flag)) {
-        config.auto_scan_enabled = flag;
-    }
-    if (json_get_bool(body, "show_hidden", &flag)) {
-        config.show_hidden = flag;
-    }
-
-    char scan_mode[12];
-    if (json_get_string(body, "scan_mode", scan_mode, sizeof(scan_mode))) {
-        if (strcmp(scan_mode, "active") == 0) {
-            config.active_scan = true;
-        } else if (strcmp(scan_mode, "passive") == 0) {
-            config.active_scan = false;
-        } else {
-            return send_error(req, "400 Bad Request", "invalid_scan_mode", "scan_mode must be active or passive");
-        }
+    if (!parse_config_json(body, &config)) {
+        return send_error(req,
+                          "400 Bad Request",
+                          "invalid_json",
+                          "Configuration JSON is invalid or contains unsupported fields");
     }
 
     err = observatory_state_update_config(&config);
@@ -587,6 +715,7 @@ static esp_err_t put_config_handler(httpd_req_t *req)
                           "Configuration values are outside allowed limits");
     }
 
+    (void)wifi_scanner_notify_config_changed();
     return get_config_handler(req);
 }
 

@@ -419,7 +419,7 @@ void network_analyzer_analyze_channels(const tracked_ap_t *tracked_aps,
         channels[i].score = (uint16_t)(score > 1000U ? 1000U : score);
         snprintf(channels[i].rating, sizeof(channels[i].rating), "%s", rating_for(interference, stability));
 
-        if (score < best_score) {
+        if (stats[i].channel <= OBSERVATORY_RECOMMENDATION_MAX_CHANNEL && score < best_score) {
             best_score = score;
             best_channel = stats[i].channel;
         }

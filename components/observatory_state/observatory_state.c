@@ -39,6 +39,11 @@ static bool same_non_empty_ssid(const char *left, const char *right)
     return left[0] != '\0' && right[0] != '\0' && strcmp(left, right) == 0;
 }
 
+static uint32_t elapsed_ms(uint32_t now_ms, uint32_t then_ms)
+{
+    return now_ms - then_ms;
+}
+
 static tracked_ap_t *find_tracked_ap(const uint8_t bssid[6])
 {
     for (uint16_t i = 0; i < s_snapshot.tracked_count; i++) {
@@ -60,6 +65,48 @@ static bool ssid_already_known(const observed_ap_t *ap)
     }
 
     return false;
+}
+
+static void remove_tracked_ap_at(uint16_t index)
+{
+    if (index >= s_snapshot.tracked_count) {
+        return;
+    }
+
+    if (index + 1U < s_snapshot.tracked_count) {
+        memmove(&s_snapshot.tracked_aps[index],
+                &s_snapshot.tracked_aps[index + 1U],
+                sizeof(s_snapshot.tracked_aps[0]) * (s_snapshot.tracked_count - index - 1U));
+    }
+    s_snapshot.tracked_count--;
+}
+
+static int find_evictable_tracked_ap(uint32_t now_ms)
+{
+    int best_index = -1;
+    uint32_t best_score = 0;
+
+    for (uint16_t i = 0; i < s_snapshot.tracked_count; i++) {
+        const tracked_ap_t *tracked = &s_snapshot.tracked_aps[i];
+        if (tracked->pinned || tracked->seen_in_current_scan) {
+            continue;
+        }
+
+        uint32_t age_ms = elapsed_ms(now_ms, tracked->ap.last_seen_ms);
+        bool eligible = tracked->missed_count >= OBSERVATORY_DISAPPEARED_AFTER_MISSED ||
+                        age_ms >= OBSERVATORY_EVICT_AFTER_MS;
+        if (!eligible) {
+            continue;
+        }
+
+        uint32_t score = (tracked->missed_count * 1000U) + (age_ms / 1000U);
+        if (score > best_score) {
+            best_score = score;
+            best_index = i;
+        }
+    }
+
+    return best_index;
 }
 
 static void append_event_raw(uint32_t timestamp_ms,
@@ -110,14 +157,15 @@ static void append_event_for_ap(uint32_t timestamp_ms,
 static void update_existing_ap(tracked_ap_t *tracked, const observed_ap_t *current)
 {
     observed_ap_t previous = tracked->ap;
+    uint32_t missed_before_update = tracked->missed_count;
 
-    if (!tracked->seen_in_previous_scan) {
+    if (tracked->disappearance_reported) {
         append_event_for_ap(current->last_seen_ms,
                             current,
                             "ap_returned",
                             "info",
                             "Access point returned after %" PRIu32 " missed scan(s)",
-                            tracked->missed_count);
+                            missed_before_update);
     }
 
     if (previous.primary_channel != current->primary_channel ||
@@ -166,6 +214,7 @@ static void update_existing_ap(tracked_ap_t *tracked, const observed_ap_t *curre
     tracked->ap.first_seen_ms = previous.first_seen_ms;
     tracked->ap.seen_count = previous.seen_count + 1;
     tracked->seen_in_current_scan = true;
+    tracked->disappearance_reported = false;
     tracked->missed_count = 0;
     rssi_history_add(&tracked->rssi_history, current->last_seen_ms, current->rssi);
 }
@@ -173,12 +222,23 @@ static void update_existing_ap(tracked_ap_t *tracked, const observed_ap_t *curre
 static void add_new_ap(const observed_ap_t *ap)
 {
     if (s_snapshot.tracked_count >= OBSERVATORY_MAX_APS) {
-        append_event_for_ap(ap->last_seen_ms,
-                            ap,
-                            "scan_failed",
-                            "error",
-                            "Access point table is full; increase maximum records");
-        return;
+        int evict_index = find_evictable_tracked_ap(ap->last_seen_ms);
+        if (evict_index >= 0) {
+            append_event_for_ap(ap->last_seen_ms,
+                                &s_snapshot.tracked_aps[evict_index].ap,
+                                "ap_evicted",
+                                "notice",
+                                "Old BSSID history evicted after %" PRIu32 " missed scan(s)",
+                                s_snapshot.tracked_aps[evict_index].missed_count);
+            remove_tracked_ap_at((uint16_t)evict_index);
+        } else {
+            append_event_for_ap(ap->last_seen_ms,
+                                ap,
+                                "scan_failed",
+                                "error",
+                                "Access point table is full; no stale BSSID can be evicted");
+            return;
+        }
     }
 
     if (ssid_already_known(ap)) {
@@ -193,6 +253,7 @@ static void add_new_ap(const observed_ap_t *ap)
     memset(tracked, 0, sizeof(*tracked));
     tracked->ap = *ap;
     tracked->seen_in_current_scan = true;
+    tracked->ssid_peer_count = 1;
     rssi_history_init(&tracked->rssi_history);
     rssi_history_add(&tracked->rssi_history, ap->last_seen_ms, ap->rssi);
 
@@ -212,13 +273,19 @@ static void detect_disappeared_aps(uint32_t timestamp_ms)
             tracked->missed_count++;
         }
 
-        if (tracked->seen_in_previous_scan && !tracked->seen_in_current_scan) {
+        bool missing_long_enough = tracked->missed_count >= OBSERVATORY_DISAPPEARED_AFTER_MISSED ||
+                                   elapsed_ms(timestamp_ms, tracked->ap.last_seen_ms) >= OBSERVATORY_DISAPPEARED_AFTER_MS;
+        if (!tracked->seen_in_current_scan &&
+            !tracked->disappearance_reported &&
+            missing_long_enough) {
             append_event_for_ap(timestamp_ms,
                                 &tracked->ap,
                                 "ap_disappeared",
                                 "warning",
-                                "Access point disappeared; last signal was %d dBm",
+                                "Access point disappeared after %" PRIu32 " missed scan(s); last signal was %d dBm",
+                                tracked->missed_count,
                                 tracked->ap.rssi);
+            tracked->disappearance_reported = true;
         }
     }
 }
@@ -244,16 +311,22 @@ static void detect_duplicate_ssids(uint32_t timestamp_ms)
             continue;
         }
 
-        uint16_t same_ssid_count = 1;
-        for (uint16_t j = (uint16_t)(i + 1); j < s_snapshot.tracked_count; j++) {
+        uint16_t same_ssid_count = 0;
+        uint16_t previous_peer_count = 1;
+        for (uint16_t j = 0; j < s_snapshot.tracked_count; j++) {
             const tracked_ap_t *right = &s_snapshot.tracked_aps[j];
-            if (right->seen_in_current_scan &&
-                same_non_empty_ssid(left->ap.ssid, right->ap.ssid)) {
+            if (!same_non_empty_ssid(left->ap.ssid, right->ap.ssid)) {
+                continue;
+            }
+            if (right->ssid_peer_count > previous_peer_count) {
+                previous_peer_count = right->ssid_peer_count;
+            }
+            if (right->seen_in_current_scan) {
                 same_ssid_count++;
             }
         }
 
-        if (same_ssid_count > 1) {
+        if (same_ssid_count > 1 && same_ssid_count > previous_peer_count) {
             char message[OBSERVATORY_EVENT_MESSAGE_LEN];
             snprintf(message,
                      sizeof(message),
@@ -265,6 +338,13 @@ static void detect_duplicate_ssids(uint32_t timestamp_ms)
                              "",
                              left->ap.ssid,
                              message);
+        }
+
+        for (uint16_t j = 0; j < s_snapshot.tracked_count; j++) {
+            tracked_ap_t *right = &s_snapshot.tracked_aps[j];
+            if (same_non_empty_ssid(left->ap.ssid, right->ap.ssid)) {
+                right->ssid_peer_count = same_ssid_count;
+            }
         }
     }
 }

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Wi-Fi Observatory</title>
+  <link rel="icon" href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="%230d3d4d"/><path d="M13 38a27 27 0 0 1 38 0" fill="none" stroke="%234fc3f7" stroke-width="5"/><path d="M22 47a14 14 0 0 1 20 0" fill="none" stroke="%235bd68a" stroke-width="5"/><circle cx="32" cy="52" r="4" fill="%23eef4f8"/></svg>'>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -24,6 +25,8 @@
     </aside>
 
     <main class="workspace">
+      <div id="connection-banner" class="banner hidden">Connection lost. Showing the last received data.</div>
+      <div id="security-warning" class="banner warning hidden">Default AP password is active. Change it in menuconfig before release use.</div>
       <header class="topbar">
         <div>
           <h1>Wi-Fi Observatory</h1>
@@ -101,11 +104,21 @@
 
       <section id="channels" class="view">
         <div class="panel">
-          <h2>Channel spectrum</h2>
+          <div class="panel-heading">
+            <h2>Channel spectrum</h2>
+            <div class="legend">
+              <span><i class="legend-line weak"></i> weak</span>
+              <span><i class="legend-line fair"></i> fair</span>
+              <span><i class="legend-line good"></i> strong</span>
+              <span><i class="legend-line selected"></i> selected</span>
+            </div>
+          </div>
           <canvas id="spectrum-chart" width="1100" height="360"></canvas>
+          <div id="spectrum-tooltip" class="chart-tooltip hidden"></div>
         </div>
         <div class="panel">
           <h2>Observed interference score</h2>
+          <p id="channel-note" class="note">Experimental recommendation based on observed access points. Validate against router region and real throughput measurements.</p>
           <canvas id="channel-chart" width="1100" height="320"></canvas>
         </div>
         <div class="table-wrap">
@@ -155,7 +168,12 @@
             <input id="setting-hidden" type="checkbox">
             <span>Hidden networks</span>
           </label>
+          <label>
+            <span>Admin password</span>
+            <input id="setting-admin-token" type="password" autocomplete="current-password" placeholder="AP password">
+          </label>
           <button class="primary" type="submit">Apply</button>
+          <div id="settings-status" class="form-status"></div>
         </form>
       </section>
 

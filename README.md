@@ -80,6 +80,43 @@ Options:
 
 The AP password is not stored in `app_main.c`.
 
+## Release Security Note
+
+The repository default AP password is:
+
+```text
+observatory1234
+```
+
+This is only a lab default so a freshly flashed board is easy to open. Before
+using the device outside a controlled workspace, change it in `idf.py
+menuconfig` under `Wi-Fi Observatory configuration -> AP password` and rebuild.
+
+The GUI also shows a warning while the default password is active.
+
+Runtime settings changes are protected by the same AP password: the browser
+dashboard sends it only when applying settings, and `PUT /api/v1/config` rejects
+requests without the `X-Observatory-Admin` header.
+
+## Release Hardening In v0.3.0
+
+- Manual scan requests are de-duplicated with a one-entry scanner command queue.
+- Timed-out scans are stopped, stale task notifications are cleared, and the
+  Wi-Fi scan result list is released before the next scan may start.
+- Runtime config changes wake the scanner task even when automatic scanning was
+  previously disabled.
+- `PUT /api/v1/config` requires the AP password in `X-Observatory-Admin`.
+- BSSID history evicts old, non-pinned entries when the fixed table is full.
+- Access-point disappearance is reported only after repeated missed scans or a
+  longer absence window.
+- Repeated same-SSID timeline noise is suppressed unless the observed group
+  size changes.
+- The browser dashboard uses WebSocket updates first and falls back to polling
+  only when WebSocket is disconnected.
+- Channel recommendations are experimental and limited to channels 1-11 for
+  safer router compatibility; validate against your router region and actual
+  throughput measurements.
+
 ## Source Layout
 
 - `main/app_main.c` - bootstraps NVS, scanner, state store, and web server.

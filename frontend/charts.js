@@ -38,6 +38,27 @@
     return top + ((-30 - clamped) / 65) * plotHeight;
   }
 
+  function hashText(text) {
+    let hash = 0;
+    for (let i = 0; i < String(text).length; i++) {
+      hash = ((hash << 5) - hash + String(text).charCodeAt(i)) | 0;
+    }
+    return Math.abs(hash);
+  }
+
+  function colorForAp(ap) {
+    const hue = hashText(ap.ssid && ap.ssid !== '<hidden>' ? ap.ssid : ap.bssid) % 360;
+    if (ap.rssi >= -59) return `hsl(${hue}, 78%, 62%)`;
+    if (ap.rssi >= -74) return `hsl(${hue}, 78%, 52%)`;
+    return `hsl(${hue}, 70%, 42%)`;
+  }
+
+  function formatTime(ms) {
+    if (!ms) return '';
+    const date = new Date(ms);
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
   window.ObservatoryCharts = {
     drawChannels(canvas, channels, recommended) {
       const { ctx, width, height } = setupCanvas(canvas);
@@ -71,9 +92,10 @@
       });
     },
 
-    drawSpectrum(canvas, aps) {
+    drawSpectrum(canvas, aps, selectedBssid) {
       const { ctx, width, height } = setupCanvas(canvas);
       clear(ctx, width, height);
+      canvas.__observatorySpectrumHits = [];
       const left = 42;
       const right = 18;
       const top = 24;
@@ -99,13 +121,21 @@
         const y = rssiToY(ap.rssi, top, plotH);
         const widthChannels = ap.width === 'HT20' ? 2.1 : 4.2;
         const radius = (widthChannels / 12) * plotW;
-        const hue = (index * 47) % 360;
-        ctx.strokeStyle = `hsl(${hue}, 78%, 62%)`;
-        ctx.lineWidth = 2;
+        const selected = ap.bssid === selectedBssid;
+        ctx.strokeStyle = selected ? '#eef4f8' : colorForAp(ap);
+        ctx.lineWidth = selected ? 4 : 2;
         ctx.beginPath();
         ctx.moveTo(center - radius, top + plotH);
         ctx.quadraticCurveTo(center, y, center + radius, top + plotH);
         ctx.stroke();
+
+        canvas.__observatorySpectrumHits.push({
+          ap,
+          x: center,
+          y,
+          radius,
+          bottom: top + plotH
+        });
       });
     },
 
@@ -145,6 +175,13 @@
         }
       });
       ctx.stroke();
+
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      ctx.fillStyle = '#93a3ad';
+      ctx.fillText(formatTime(first.timestamp_ms), left, height - 8);
+      const rightLabel = formatTime(last.timestamp_ms);
+      ctx.fillText(rightLabel, Math.max(left, width - right - ctx.measureText(rightLabel).width), height - 8);
     }
   };
 })();
