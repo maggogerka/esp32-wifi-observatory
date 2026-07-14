@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wi-Fi Observatory</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="nav">
+      <div class="brand">
+        <span class="brand-mark">WO</span>
+        <div>
+          <strong>Wi-Fi Observatory</strong>
+          <span id="device-name">ESP32-S3</span>
+        </div>
+      </div>
+      <button class="nav-link active" data-view="dashboard">Dashboard</button>
+      <button class="nav-link" data-view="channels">Channels</button>
+      <button class="nav-link" data-view="timeline">Timeline</button>
+      <button class="nav-link" data-view="settings">Settings</button>
+      <button class="nav-link" data-view="device">Device</button>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div>
+          <h1>Wi-Fi Observatory</h1>
+          <span id="last-update">Waiting for first scan</span>
+        </div>
+        <div class="actions">
+          <span id="ws-state" class="badge neutral">WS connecting</span>
+          <span id="scanner-state" class="badge neutral">Idle</span>
+          <button id="scan-now" class="primary">Scan now</button>
+        </div>
+      </header>
+
+      <section id="dashboard" class="view active">
+        <div class="metrics">
+          <div class="metric"><span>Access points</span><strong id="metric-aps">0</strong></div>
+          <div class="metric"><span>Unique SSIDs</span><strong id="metric-ssids">0</strong></div>
+          <div class="metric"><span>Strongest</span><strong id="metric-strongest">-</strong></div>
+          <div class="metric"><span>Recommended CH</span><strong id="metric-channel">-</strong></div>
+          <div class="metric"><span>Events</span><strong id="metric-events">0</strong></div>
+          <div class="metric"><span>Free heap</span><strong id="metric-heap">-</strong></div>
+        </div>
+
+        <div class="filters">
+          <input id="filter-text" type="search" placeholder="SSID or BSSID">
+          <select id="filter-channel">
+            <option value="">All channels</option>
+          </select>
+          <select id="filter-security">
+            <option value="">All security</option>
+            <option>OPEN</option>
+            <option>WPA</option>
+            <option>WPA2</option>
+            <option>WPA/WPA2</option>
+            <option>WPA2/WPA3</option>
+            <option>WPA3</option>
+          </select>
+          <select id="filter-rssi">
+            <option value="-100">All signals</option>
+            <option value="-80">&gt;= -80 dBm</option>
+            <option value="-70">&gt;= -70 dBm</option>
+            <option value="-60">&gt;= -60 dBm</option>
+            <option value="-50">&gt;= -50 dBm</option>
+          </select>
+          <label class="check">
+            <input id="filter-hidden" type="checkbox" checked>
+            <span>Hidden</span>
+          </label>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-sort="ssid">SSID</th>
+                <th data-sort="bssid">BSSID</th>
+                <th data-sort="rssi">RSSI</th>
+                <th data-sort="channel">CH</th>
+                <th data-sort="width">Width</th>
+                <th data-sort="auth">Security</th>
+                <th>PHY</th>
+                <th data-sort="wps">WPS</th>
+                <th data-sort="seen_count">Seen</th>
+              </tr>
+            </thead>
+            <tbody id="ap-table"></tbody>
+          </table>
+        </div>
+
+        <aside id="ap-detail" class="detail empty">
+          <h2>Access point</h2>
+          <div id="detail-body">Select a BSSID</div>
+          <canvas id="history-chart" width="720" height="240"></canvas>
+        </aside>
+      </section>
+
+      <section id="channels" class="view">
+        <div class="panel">
+          <h2>Channel spectrum</h2>
+          <canvas id="spectrum-chart" width="1100" height="360"></canvas>
+        </div>
+        <div class="panel">
+          <h2>Observed interference score</h2>
+          <canvas id="channel-chart" width="1100" height="320"></canvas>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>CH</th>
+                <th>APs</th>
+                <th>Strongest</th>
+                <th>Wide</th>
+                <th>Score</th>
+                <th>Stability</th>
+                <th>Rating</th>
+              </tr>
+            </thead>
+            <tbody id="channel-table"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="timeline" class="view">
+        <div id="events-list" class="timeline"></div>
+      </section>
+
+      <section id="settings" class="view">
+        <form id="settings-form" class="settings-grid">
+          <label>
+            <span>Scan interval</span>
+            <input id="setting-interval" type="number" min="5000" max="60000" step="1000">
+          </label>
+          <label>
+            <span>Maximum records</span>
+            <input id="setting-max-records" type="number" min="1" max="64" step="1">
+          </label>
+          <label>
+            <span>Scan mode</span>
+            <select id="setting-scan-mode">
+              <option value="active">Active</option>
+              <option value="passive">Passive</option>
+            </select>
+          </label>
+          <label class="check">
+            <input id="setting-auto" type="checkbox">
+            <span>Automatic scanning</span>
+          </label>
+          <label class="check">
+            <input id="setting-hidden" type="checkbox">
+            <span>Hidden networks</span>
+          </label>
+          <button class="primary" type="submit">Apply</button>
+        </form>
+      </section>
+
+      <section id="device" class="view">
+        <div id="device-info" class="device-grid"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
