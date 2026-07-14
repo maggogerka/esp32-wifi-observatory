@@ -52,6 +52,8 @@ Then connect to the board AP and open:
 ```text
 http://192.168.4.1
 ```
+<img width="1871" height="980" alt="image" src="https://github.com/user-attachments/assets/37936c44-042b-4360-854b-f0bc36fa68dd" />
+
 
 ## Configuration
 
@@ -66,6 +68,7 @@ Section:
 ```text
 Wi-Fi Observatory configuration
 ```
+
 
 Options:
 
