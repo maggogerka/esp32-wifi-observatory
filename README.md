@@ -2,6 +2,10 @@
 
 Autonomous ESP32-S3 Wi-Fi analysis device with a local browser dashboard.
 
+This tool only observes wireless networks that are within the ESP32-S3 radio
+reception range. It cannot discover remote networks outside the local RF
+environment and does not scan wired networks.
+
 ## Current Version
 
 v0.3.0
