@@ -1,0 +1,37 @@
+menu "Wi-Fi Observatory configuration"
+
+    config OBSERVATORY_AP_PASSWORD
+        string "Setup AP password"
+        default "observatory1234"
+        help
+            WPA2 password for the local ESP32-S3 access point.
+            Must be at least 8 characters.
+
+    config OBSERVATORY_AP_CHANNEL
+        int "Access point channel"
+        range 1 13
+        default 6
+        help
+            Channel used by the ESP32-S3 local access point.
+
+    config OBSERVATORY_SCAN_INTERVAL_MS
+        int "Scan interval in milliseconds"
+        range 5000 60000
+        default 20000
+        help
+            Automatic scan interval. AP+STA scanning shares one radio, so avoid very short intervals.
+
+    config OBSERVATORY_MAX_AP_RECORDS
+        int "Maximum AP records"
+        range 1 64
+        default 32
+        help
+            Maximum number of access point records returned and tracked per scan.
+
+    config OBSERVATORY_SHOW_HIDDEN
+        bool "Enable hidden networks"
+        default y
+        help
+            Include hidden SSIDs in scan results.
+
+endmenu
